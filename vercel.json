@@ -1,0 +1,44 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "pnpm install --no-frozen-lockfile",
+  "functions": {
+    "app/api/cron/accrual-run/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    },
+    "app/api/cron/maturity-notices/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    },
+    "app/api/cron/payment-ops/route.ts": {
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
+    }
+  },
+  "schedules": {
+    "accrual-run": {
+      "schedule": "10 0 * * *",
+      "timezone": "Africa/Lagos",
+      "function": "api/cron/accrual-run"
+    },
+    "maturity-notices": {
+      "schedule": "0 8 * * *",
+      "timezone": "Africa/Lagos",
+      "function": "api/cron/maturity-notices"
+    },
+    "payment-ops": {
+      "schedule": "20 0 * * *",
+      "timezone": "Africa/Lagos",
+      "function": "api/cron/payment-ops"
+    }
+  }
+}

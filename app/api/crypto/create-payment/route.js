@@ -1,0 +1,170 @@
+import { NextResponse } from 'next/server'
+import crypto from 'node:crypto'
+import ledgerCore from '../../../../ledger-core.js'
+import cryptapiClientModule from '../../../../cryptapi-client.js'
+import ordersModule from '../../../../crypto-orders.js'
+
+const { getConfig, cryptapiPayoutAddress } = ledgerCore
+const { createCryptApiClient } = cryptapiClientModule
+const { createOrderStore } = ordersModule
+
+const NETWORKS = new Set(['BSC', 'BEP20', 'BNB', 'TRON', 'TRC20'])
+
+function webhookSecretFor(orderId) {
+  const secret = process.env.CRYPTAPI_WEBHOOK_SECRET
+  if (!secret) throw new Error('CRYPTAPI_WEBHOOK_SECRET is not configured')
+  return crypto.createHmac('sha256', secret).update(orderId).digest('hex')
+}
+
+const STATIC_NETWORK = {
+  BSC: 'BEP20',
+  BNB: 'BEP20',
+  BEP20: 'BEP20',
+  TRON: 'TRC20',
+  TRC20: 'TRC20',
+}
+
+function xanoOrigin() {
+  return String(process.env.XANO_BASE_URL || '').trim().replace(/\/+$/, '').replace(/\/api:[^/]+$/, '')
+}
+
+function xanoServiceToken() {
+  return String(process.env.XANO_SERVICE_TOKEN || process.env.XANO_ADMIN_TOKEN || '').trim().replace(/^Bearer\s+/i, '')
+}
+
+let staticEndpointCache = { at: 0, rows: [] }
+
+async function activeStaticEndpoint(network) {
+  const origin = xanoOrigin()
+  const token = xanoServiceToken()
+  if (!origin || !token) return null
+  const now = Date.now()
+  if (now - staticEndpointCache.at > 60_000) {
+    const res = await fetch(`${origin}/api:yYNRHo4K/admin/payment-endpoints`, {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: 'no-store',
+    })
+    if (!res.ok) return null
+    const body = await res.json().catch(() => null)
+    const rows = body?.endpoints ?? body?.data?.endpoints ?? body?.items ?? body?.data ?? []
+    if (!Array.isArray(rows)) return null
+    staticEndpointCache = { at: now, rows }
+  }
+  return staticEndpointCache.rows.find((row) =>
+    String(row?.asset ?? '').toUpperCase() === 'USDT' &&
+    String(row?.network ?? '').toUpperCase() === STATIC_NETWORK[network] &&
+    String(row?.status ?? '').toLowerCase() === 'active' &&
+    Boolean(row?.address)
+  ) ?? null
+}
+
+function isDomainVerificationError(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return /verify your domain/i.test(message)
+}
+
+export async function POST(request) {
+  try {
+    const body = await request.json().catch(() => ({}))
+    const network = String(body.network ?? 'TRC20').toUpperCase()
+    const userId = body.userId ?? body.user_id
+    const orderId = String(body.orderId ?? body.order_id ?? `ord_${crypto.randomUUID()}`)
+    const amount = body.amount != null && body.amount !== '' ? Number(body.amount) : null
+    const maturityAt = body.maturityAt ?? body.maturity_at ?? null
+    const durationDays = body.durationDays ?? body.duration_days ?? null
+
+    if (!userId) return NextResponse.json({ error: 'userId is required' }, { status: 400 })
+    if (!NETWORKS.has(network)) return NextResponse.json({ error: 'unsupported network' }, { status: 400 })
+    if (amount != null && !(amount > 0)) {
+      return NextResponse.json({ error: 'amount must be positive' }, { status: 400 })
+    }
+
+    const origin = new URL(request.url).origin
+    const callbackBase = process.env.CRYPTAPI_CALLBACK_URL || `${origin}/api/crypto/webhook`
+    const nonce = crypto.randomBytes(16).toString('hex')
+    const secret = webhookSecretFor(orderId)
+    const callbackUrl = `${callbackBase}${callbackBase.includes('?') ? '&' : '?'}order_id=${encodeURIComponent(orderId)}&secret=${secret}`
+
+    const cfg = getConfig()
+    const store = createOrderStore()
+    await store.createOrder({
+      order_id: orderId,
+      user_id: String(userId),
+      network,
+      currency: 'USDT',
+      expected_amount: amount,
+      maturity_at: maturityAt,
+      duration_days: durationDays,
+      nonce,
+    })
+
+    const client = createCryptApiClient(cfg)
+    let created
+    try {
+      created = await client.createDepositAddress({
+        network,
+        userId: String(userId),
+        nonce,
+        callbackUrl,
+        payoutAddress: cryptapiPayoutAddress(cfg, network),
+      })
+    } catch (error) {
+      if (isDomainVerificationError(error)) {
+        const endpoint = await activeStaticEndpoint(network).catch(() => null)
+        if (endpoint) {
+          const minimum = endpoint.min_amount != null ? String(Number(endpoint.min_amount) / 100) : undefined
+          await store.updateOrder(orderId, {
+            status: 'pending',
+            address_in: endpoint.address,
+            metadata: {
+              provider: 'static',
+              asset: 'USDT',
+              network,
+              address_in: endpoint.address,
+              instructions: endpoint.instructions ?? null,
+              confirmations: endpoint.confirmations ?? null,
+              memo: endpoint.memo ?? null,
+            },
+          }).catch(() => {})
+          return NextResponse.json({
+            order_id: orderId,
+            network,
+            currency: 'USDT',
+            address_in: endpoint.address,
+            minimum,
+            amount,
+            order_status: 'pending',
+            provider: 'static',
+            instructions: endpoint.instructions ?? null,
+            confirmations: endpoint.confirmations ?? null,
+          })
+        }
+      }
+      await store.updateOrder(orderId, {
+        status: 'failed',
+        error: error instanceof Error ? error.message : String(error),
+      }).catch(() => {})
+      throw error
+    }
+
+    await store.updateOrder(orderId, {
+      address_in: created.address_in,
+      minimum: created.minimum_transaction_coin,
+      metadata: { provider: 'cryptapi', address_in: created.address_in },
+    })
+
+    return NextResponse.json({
+      order_id: orderId,
+      network,
+      currency: 'USDT',
+      address_in: created.address_in,
+      address_out: created.address_out,
+      minimum: created.minimum_transaction_coin,
+      amount,
+      order_status: 'pending',
+    })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unable to create payment'
+    return NextResponse.json({ error: message }, { status: 502 })
+  }
+}

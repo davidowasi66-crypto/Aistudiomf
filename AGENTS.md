@@ -1,0 +1,179 @@
+# Madallion Fund
+
+Next.js 16 frontend with a Xano backend and double-entry ledger.
+
+## Xano
+
+- Workspace: `170283`
+- Ledger API group: `438134`
+- Payments API group: `439002`
+- Admin API group: `438767`
+- Admin frontend uses `/api:yYNRHo4K/*` through `xanoAdminFunctionRequest`.
+- Member payment routes use `/api:dKuEO75q/*` through `xanoPaymentRequest`.
+- Xano has no `timestamp_add_days` filter. Use `add_secs_to_timestamp` (for example, `"now"|add_secs_to_timestamp:86400`).
+- `now` inside a JSON object literal is stored as the string `"now"`. Use `"now"|add_secs_to_timestamp:0` when writing a timestamp into `metadata`.
+- Meta MCP (workspace writes): `https://x8ki-letl-twmt.n7.xano.io/x2/mcp/meta/mcp/stream`, authenticated with `Authorization: Bearer $XANO_MCP_TOKEN` (Metadata API JWT). The docs-only MCP (`/x2/mcp/AcBu18kt/...`) cannot write to the workspace.
+- `user.lock_until` (timestamp) holds the wallet lock. Deposit credit sets it to `now + LOCK_PERIOD_DAYS` (default 30); the plan maturity can override it.
+- `account.fee_retained` (int, minor units) tracks cumulative early-exit fees retained on `platform:early_exit_fee:<ledger_id>`.
+- `account` has a composite unique index on `(account_number, ledger_id)` so each ledger can hold its own `platform:cash` account.
+- `crypto_orders` table (id `921685`) stores CryptAPI checkout orders: `order_id` (unique), `user_id`, `network`, `asset`, `amount`, `address_in`, `nonce`, `status`, `txid_in`, `value_coin`, `value_forwarded_coin`, `ledger_status`, `paid_at`, `metadata`.
+
+## Payment rails
+
+- `payment_endpoints` table stores admin-managed deposit addresses per asset/network.
+- `payment_events` table is the audit trail for webhooks, on-chain verification, and reconciliation.
+- `deposit/address` returns only active endpoints to members.
+- `admin/payment-endpoints` lists, creates, updates, and archives deposit points.
+- `payments/verify-deposit` verifies TRC20 and EVM deposits against public chain RPCs.
+- `admin/payment-events` and `admin/reconciliation` power the admin operations pages.
+
+## Commands
+
+```bash
+npm run dev
+npm run build
+npx tsc --noEmit
+```
+
+## Admin pages
+
+- `/admin/payment-points` — deposit wallets per network
+- `/admin/payment-events` — webhook and verification log, manual verify
+- `/admin/reconciliation` — stale payments and exception queue
+
+## Fee settings
+
+- `fee_settings` table stores admin-controlled fee rules by fee type, asset, and network.
+- Resolution order: asset+network, asset+ALL, ALL+network, ALL+ALL. Missing specific rules fall back to `withdrawal`.
+- `payments/resolve_fee` performs the cascade.
+- `ledger-api/fee-policy` reads `fee_settings`; optional `asset` and `network` query params select overrides.
+- `withdrawal/request` ignores client `fee_bps` and reads the server fee rule. The legacy input remains only for old clients.
+- `/admin/fee-settings` sets rate, min/max fee, minimum amount, and enabled/disabled per stablecoin/network.
+- Fee split controls remain separate in `/admin/payment-controls`.
+
+## Payment automation
+
+- `payment_settings` is a singleton row (id=1) controlling auto-credit, fee split, and sweep automation.
+- `wallet_sweep_targets` stores the cold wallet per asset/network and threshold.
+- `wallet_sweeps` is the hot-to-cold instruction queue.
+- `payments/auto_credit_deposit` credits a verified deposit and optionally queues a sweep.
+- `admin/apply-fee-split` posts fee revenue/reserve entries for settled withdrawals.
+- `/admin/payment-controls` controls the switches and targets.
+- `/admin/wallet-sweeps` records broadcast hashes and completion.
+- `/api/cron/payment-ops` runs the fee split daily.
+
+## Admin alerts
+
+- `ADMIN_ALERT_WEBHOOK` is `/api/admin/alerts/topup`; it resolves via `APP_URL`/`NEXT_PUBLIC_APP_URL`, or `VERCEL_URL` on Vercel. Set `APP_URL` to a custom domain when needed.
+- `ADMIN_ALERT_SECRET` signs the JSON body with HMAC-SHA256 (`X-Admin-Alert-Signature`); the sender also sends `X-Admin-Alert-Timestamp`.
+- The receiver rejects invalid signatures and timestamps older than 5 minutes.
+- The receiver stores alerts in `payment_events` via `POST /api:yYNRHo4K/admin/alerts`; they appear in `/admin/payment-events`.
+- `xano-withdraw-handler.js` sends a `withdrawal.queued_for_topup` alert when the vault balance is below the net payout.
+- `test-admin-alert.js` verifies signing, replay rejection, and payment_events storage offline.
+
+## Crypto Chief
+
+- Active for hot-wallet payouts. Credentials: `CRYPTO_CHIEF_MERCHANT_ID`, `CRYPTO_CHIEF_API_KEY`; requests are HMAC-SHA256 v1 signed.
+- Payout: `POST /v1/payout/execute`; balance: `POST /v1/blockchain/wallet/balance`.
+- The earlier 2026-12-01 removal note is obsolete; the integration is back in use.
+
+## Admin-only ledger endpoints
+
+- `POST /api:ledger-api/admin/seed`, `POST /api:ledger-api/transactions/{id}/reverse`, `POST /api:ledger-api/accrual/run`, and `POST /api:ledger-api/bank/sync` require a user token and an admin/superadmin role.
+- `/api/cron/accrual-run` authenticates with `getXanoServiceToken()`; do not call `/accrual/run` without a token.
+- `POST /api:dKuEO75q/webhook` is still public and does not verify a gateway signature. Add signature verification before exposing it publicly.
+
+## Member wallet
+
+- Withdrawal minimums in `lib/program-limits.ts`: first withdrawal 5 USDT, standard 10 USDT. Rail minimums are Polygon 5, BEP20 10, TRC20 25; the first Polygon withdrawal is free.
+- Wallet hero order: Available → status strip (locked principal + accrued with dates) → CTAs → stats strip → activity → ledger row.
+- The ledger row opens a sheet ordered Principal held → Accrued interest → Available; it is an internal view, not a set of member-facing balance cards.
+- Certificates live on the investments/profile path, not the wallet.
+
+## Early exit
+
+- `POST /api:ledger-api/investments/{investment_id}/early-exit` is a **partial** exit. It does not close the position.
+- `amount` is in minor units. It must be at least 10 USDT and at most 30% of `metadata.original_principal`. Omit it to take the maximum allowed.
+- Partial exits open on day 7 and close 7 days before maturity. Trial positions and positions that already used their one partial exit are rejected.
+- The penalty comes from `payments/resolve_fee` with fee key `early_exit` (currently 500 bps = 5%) and applies only to the exited amount. Min/max fee rules are honoured.
+- Wallet withdrawals use the same rule: `withdrawal/request` sets `is_early` when `now < user.lock_until`, resolves `early_exit`, and stores `fee_amount`/`net_amount` in the transaction metadata.
+- `fn_approval_decision` settlement debits the member principal for the full requested amount, credits `platform:cash` for the net payout, credits `platform:early_exit_fee:<ledger_id>` for the fee, and increments `account.fee_retained`.
+- `payments/auto_credit_deposit` and the admin deposit approval set `user.lock_until = now + 30 days` (or `lock_period_days`).
+- Unpaid accrued interest on the exited slice is paid with the exit. The rest of the unpaid interest stays attached to the remaining principal.
+- Ledger entries debit `platform:cash:{ledger_id}` for the exit amount, credit the member principal wallet for the net payout, credit `platform:early_exit_fee:{ledger_id}` for the penalty, and debit `platform:interest_expense:{currency}` for any accrued interest paid.
+- A partial exit reduces `principal`, sets `metadata.partial_exit_taken`, and leaves the same rate and original maturity date.
+- Requests use the deterministic key `partial_exit:{investment_id}`; a completed replay returns `already_processed` with the original result.
+- Plan metadata `early_exit_allowed` gates the endpoint and the member UI. All active plans are enabled.
+- Member UI lives in `components/early-exit-card.tsx`, rendered on each active investment row.
+
+## Ledger request budget
+
+- Xano rate-limits one IP after roughly ten requests per minute. `lib/xano-auth.ts` keeps a rolling five-request/60s window in `localStorage`, serializes requests with a 2s gap, caches GETs for 5 minutes, and persists a 70s cooldown after a 429.
+- Never add fallback chains that call several Xano endpoints after a 429. `getPlans` uses the `/api/plans` BFF once and throws so SWR can retry; plan widgets share `antiThrottleSwrConfig`, which does not add a short 429 retry.
+- The dashboard loads profile, accounts, then transactions, and skips later calls while throttled. Activity feed and referral credits are delayed so they do not compete with the first paint.
+- Do not mount the investment tracking widget while the dashboard is rate-limited; it would spend another request inside the same window.
+
+## Crypto checkout (CryptAPI) and hot-wallet payouts
+
+- CryptAPI (cryptapi.io) handles deposits and forwards directly to the per-network vault. No API key.
+- Create: `GET /{ticker}/create/?address=<vault>&callback=<url>&pending=1&confirmations=N&post=1`.
+- Tickers: `bep20/usdt` (BSC), `trc20/usdt` (Tron).
+- `POST /api/crypto/create-payment` creates an order and calls CryptAPI with `vaultAddressFor(cfg, network)`.
+- Callback: `/api/crypto/webhook?order_id=...&secret=<HMAC(order_id)>`; key is `CRYPTAPI_WEBHOOK_SECRET`.
+- Verify the `x-ca-signature` RSA-SHA256 header over the raw POST body and the per-order secret. Respond `*ok*`.
+- `CRYPTAPI_CALLBACK_URL` must be a public HTTPS URL on a domain verified at cryptapi.io.
+- Crypto Chief requests use HMAC-SHA256 v1: `Merchant`, `X-CC-Timestamp`, `X-CC-Nonce`, `X-CC-Signature: v1=...`.
+- Payout: `POST /v1/payout/execute` body `{order_id, amount, network, coin, to_address}`; networks `BSC_MAINNET`/`TRON_MAINNET`, coin `USDT`.
+- Balance: `POST /v1/blockchain/wallet/balance` body `{chain, addresses:[vault], contracts:[usdt]}`; read `human_value`.
+- Crypto Chief holds the internal hot wallet; CryptAPI deposits land directly in the per-network vault.
+- `crypto-orders.js` uses Xano when `XANO_BASE_URL` and a usable token/login are set, else an in-memory store (not durable/serverless). It normalizes quoted/`Bearer ` values and tries `XANO_SERVICE_TOKEN`, `XANO_ADMIN_TOKEN`, then `XANO_CRON_TOKEN`; on 401 it logs in with `XANO_SERVICE_EMAIL`/`XANO_ADMIN_EMAIL`/`XANO_CRON_EMAIL` plus the matching password and retries. A live Node test returned `mode xano`.
+- Xano order endpoints (Ledger group, user auth): `POST /api:ledger-api/crypto-orders`, `GET /api:ledger-api/crypto-orders/{order_id}`, `POST /api:ledger-api/crypto-orders/{order_id}/status`.
+- `XANO_SERVICE_TOKEN` must be a Xano **user login token** from `POST /api:r2YmAApr/auth/login` (or another token carrying a user ID). The Metadata API JWT (`XANO_MCP_TOKEN`, `aud: xano:meta`) and workspace/dev API tokens are rejected by the Ledger API with 401. Login tokens expire; setting `XANO_SERVICE_EMAIL`/`XANO_SERVICE_PASSWORD` lets the order store refresh automatically.
+- Service admin: `service.openhands@madallion.fund` (user 61, role admin). `XANO_SERVICE_TOKEN` and `XANO_ADMIN_TOKEN` are its login token; `XANO_SERVICE_EMAIL`/`XANO_SERVICE_PASSWORD` and `XANO_ADMIN_EMAIL`/`XANO_ADMIN_PASSWORD` are in `.env`. Rotate by logging in again and replacing the tokens.
+- `test-ledger-flow.js` verifies the Crypto Chief signing vector and the CryptAPI RSA callback path offline.
+
+### Static deposit fallback while the callback domain is unverified
+
+- CryptAPI returns `400 Please verify your domain` for new addresses until the callback host is verified at https://cryptapi.io/verify_domain.
+- `POST /api/crypto/create-payment` catches that error and falls back to the active `payment_endpoints` row for USDT on the requested network.
+- The fallback response sets `provider: "static"`; the member sends USDT to the configured address and submits the transaction hash in the checkout.
+- `POST /api/crypto/verify` forwards the hash to `payments/verify-deposit` with the member's Xano session cookie, then marks the `crypto_orders` row paid with the service token.
+- Active static endpoints: USDT BEP20 `0x09417bc372cF3F77c901393F2840bDb50C9CA7e2` (min 10 USDT), USDT TRC20 `TZ7uikcN7EXv4DPCGSUqBwienWGdmtu1tH` (min 25 USDT).
+- When the callback domain is verified, the dynamic CryptAPI address flow resumes automatically; the static path only triggers on the domain-verification error.
+
+### Xano wallet credit for confirmed deposits
+
+- A confirmed CryptAPI deposit credits the member wallet through the existing admin functions:
+  `POST /api:yYNRHo4K/fn_admin_record_deposit` then `POST /api:yYNRHo4K/fn_approval_decision` (`p_kind: "deposit"`, `p_decision: "approve"`).
+- Required: `XANO_ADMIN_URL` plus `XANO_ADMIN_TOKEN` (or `XANO_ADMIN_EMAIL`/`XANO_ADMIN_PASSWORD` + `XANO_AUTH_URL`).
+- `CRYPTAPI_DEPOSIT_CHANNEL` selects the channel code; default `other`.
+- Orders expose `ledger_status`: `credited`, `pending_second_approval`, or `pending_configuration`.
+- If Xano admin is not configured, the webhook marks the order paid with `ledger_status: "pending_configuration"` instead of silently claiming a credit.
+- Verified with four test credits to user 58 (`user:58:principal`, ledger 33): 1.00 + 0.50 + 0.25 + 0.10 USD, final balance `185`, `lock_until` 2027-01-11. The composite `account` index was required so `platform:cash` can exist in each ledger.
+
+## CryptAPI deposit split and Crypto Chief wallets (2026-12-12)
+
+- Cold (Trust Wallet): BSC `0x09417bc372cF3F77c901393F2840bDb50C9CA7e2`, TRON `TZ7uikcN7EXv4DPCGSUqBwienWGdmtu1tH`.
+- Hot (Crypto Chief internal): BSC `0x722EC4a5a1eF1526d8316d33DEeA66eD6170379c` ("Hotwallet payout"), TRON `THLcEjxuAcCnXQ4gfkcn2yynQJew6GokXn` ("Hot wallet TRON", generated with `POST /v1/wallets/generate`).
+- `CRYPTAPI_COLD_WALLET_BSC` / `CRYPTAPI_COLD_WALLET_TRON` hold the cold addresses. `CC_VAULT_ADDRESS_BSC` / `CC_VAULT_ADDRESS_TRON` hold the internal hot masters.
+- CryptAPI address string is `0.8@cold|0.2@hot` (`CRYPTAPI_COLD_SPLIT=0.8`, `CRYPTAPI_HOT_SPLIT=0.2`). It falls back to 100% hot if the cold address is missing or equal to hot.
+- Crypto Chief wallet discovery: `POST /v1/wallets/list` with an empty JSON body. Generation: `POST /v1/wallets/generate` with `{wallet_type, chain_family, label}`.
+
+## Public stats and sample activity (2026-12-13)
+
+- `/api/stats` reads `fn_admin_dashboard`, `ledger/admin/dashboard`, and `fn_admin_plan_accruals`; `getXanoServiceToken()` prefers `XANO_SERVICE_TOKEN`, then `XANO_CRON_TOKEN`/`XANO_ADMIN_TOKEN`, then `XANO_SERVICE_EMAIL`/`XANO_SERVICE_PASSWORD`.
+- When live figures are unavailable, `seededPublicStats()` serves a launch baseline. The UI labels it `Launch baseline` and says live ledger totals replace it; do not call seeded figures ledger-reported.
+- `ActivityTicker` shows sample rows only when the live feed is empty. The header and section display a `Sample` label, and live and sample rows are never mixed.
+
+## Static deposit claim risk (2026-12-13)
+
+- A shared `payment_endpoints` address cannot identify the sender. `/api/crypto/verify` forwards a member-supplied hash to `payments/verify-deposit`, which credits the authenticated member. The first member to claim a public tx hash wins.
+- Until the CryptAPI callback domain is verified, require admin review for static deposits or match the tx amount/recipient to a pending order before crediting. The long-term fix is a unique address per order.
+- The public proof page shows user 58's test deposits as live proof cards. Mark or remove test deposits before launch.
+
+## Ledger cleanup (2026-12-13)
+
+- Investment #1 (user 1, plan 8) was orphaned test data: user 1 does not exist and plan 8 is not in the live catalogue. It was marked `cancelled`.
+- Transaction 18 (`INT-1-2026-12-10`, 1,250 cents) was reversed with transaction 27. Ledger 22 now nets to zero.
+- The admin dashboard no longer reports a capital reserve deficit. The remaining warning is a zero surplus buffer (assets = liabilities), not a deficit.
+- Ledger 33 (user 58) is fully backed: 185 cents of `platform:cash` against 185 cents of principal.

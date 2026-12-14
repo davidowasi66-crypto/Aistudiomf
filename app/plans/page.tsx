@@ -1,0 +1,72 @@
+'use client'
+
+import { useEffect, useState } from 'react'
+import Link from 'next/link'
+import useSWR from 'swr'
+import { antiThrottleSwrConfig } from '@/lib/swr'
+import { Layers } from 'lucide-react'
+import { PlanCard } from '@/components/plan-card'
+import { PlanCalculator } from '@/components/investment-widgets'
+import { getPlans, PLANS_KEY } from '@/lib/investment-api'
+import { getXanoSession } from '@/lib/xano-auth'
+import { MemberTabBar } from '@/components/member-tab-bar'
+import { ActivityTicker } from '@/components/activity-ticker'
+
+export default function PlansPage() {
+  const [hasSession, setHasSession] = useState(false)
+  useEffect(() => {
+    setHasSession(Boolean(getXanoSession()?.authenticated))
+  }, [])
+  const { data: catalogue, isLoading } = useSWR(PLANS_KEY, getPlans, antiThrottleSwrConfig)
+  const plans = catalogue?.plans ?? []
+  const sourceNote =
+    catalogue?.source === 'live'
+      ? 'Rates follow the current plan catalogue.'
+      : 'Live plan terms are unavailable. Retrying shortly.'
+
+
+  return (
+    <main className={`cinematic-page film-grain min-h-screen bg-[#06130F] px-4 py-6 text-[#eaf2ed] sm:px-8 sm:py-10 ${hasSession ? 'member-tab-page' : ''}`}>
+      <div className="mx-auto max-w-6xl">
+        <Link href="/" className="font-bold text-[#0b4537]">
+          Madallion fund
+        </Link>
+        <div className="mt-12 max-w-2xl sm:mt-20">
+          <p className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-[.18em] text-[#65a85c]"><Layers size={14} aria-hidden="true" /> Live plan table</p>
+          <h1 className="mt-3 text-5xl font-semibold tracking-[-.06em] text-[#0b4537]">
+            Choose your pace of growth.
+          </h1>
+          <p className="mt-5 text-lg leading-8 text-[#60716b]">
+            Plan terms and availability are loaded from the investment system, so every page stays in sync. Any usage limits attach to an investment plan; they are not separate membership subscriptions.
+          </p>
+        </div>
+        <div className="mt-8">
+          <ActivityTicker variant="landing" />
+        </div>
+        {isLoading ? (
+          <p className="mt-12 text-sm text-[#60716b]">Loading available plans…</p>
+        ) : (
+          <>
+            <div id="catalogue" className="mt-8 grid items-stretch gap-4 md:grid-cols-2 xl:mt-12 xl:grid-cols-3 xl:gap-5">
+              {plans.length === 0 ? (
+                <p className="col-span-full rounded-2xl border border-white/10 bg-white/[.04] p-6 text-sm text-[#9EB0A8]">
+                  Live plan terms are unavailable. The catalogue will appear as soon as the ledger responds.
+                </p>
+              ) : plans.map((plan, index) => (
+                <PlanCard key={plan.id ?? index} plan={plan} />
+              ))}
+            </div>
+          </>
+        )}
+        <div className="mt-10">
+          <PlanCalculator plans={plans} sourceNote={sourceNote} />
+        </div>
+        <p className="mt-10 text-xs leading-5 text-[#829088]">
+          Returns shown are illustrative targets, not guarantees. Investment involves risk and capital may be at risk.{' '}
+          {sourceNote}
+        </p>
+      </div>
+      {hasSession && <MemberTabBar />}
+    </main>
+  )
+}
